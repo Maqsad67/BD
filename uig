@@ -1,0 +1,694 @@
+"""
+Path-based reverse proxy using only the Python standard library.
+http://x.x.x.x.xdnn1/     ->  http://dnn1:50072
+http://x.x.x.x.x          ->  index page listing every route
+Run on the machine that can reach the UIs:
+   python ui_gateway.py
+"""
+import html
+import json
+import os
+import http.client
+import http.server
+import re
+import select
+import socket
+import socketserver
+import ssl
+import threading
+from urllib.parse import urlsplit
+# ------------------------------------------------------------------ config ---
+LISTEN_HOST = "0.0.0.0"
+LISTEN_PORT = 8080
+PUBLIC_HOST = "xxxxxx:8080"    # fallback only: links follow whatever address the browser used
+                                   # (localhost:8080, xxxxxx:8080, a hostname...)
+# route name -> port: /dnn1 goes to http://dnn1:50072 (your hosts-file alias)
+# route name -> full URL for anything different, e.g. an https UI
+ROUTES = {
+   # Dev
+   "dnn1": 50072, "dnn2": 50072, "dnn3": 50072,
+   "djn1": 50072, "djn2": 50072, "djn3": 50072,
+   "ddn1": 50072, "ddn2": 50072,
+   # SIT
+   "snn1": 50072, "snn2": 50072, "snn3": 50072,
+   "sjn1": 50072, "sjn2": 50072, "sjn3": 50072,
+   "sdn1": 50072, "sdn2": 50072, "sdn3": 50072, "sdn4": 50072,
+   # UAT
+   "unn1": 50072,
+   "udn1": 50072, "udn2": 50072,
+   # Pre-Prod
+   "pnn1": 50072, "pnn2": 50072, "pnn3": 50072,
+   "pjn1": 50072, "pjn2": 50072, "pjn3": 50072, "pjn4": 50072, "pjn5": 50072,
+   "pdn1": 50072, "pdn2": 50072, "pdn3": 50072, "pdn4": 50072,
+   "pdn5": 50072, "pdn6": 50072, "pdn7": 50072,
+   # Other
+   "uat": "https://fincoreuat.sbi",
+   "uatemail":"https://ebmsmg-webmail.sbiuat.bank.in/"
+   # --- https UIs are proxied the same way, just give the full URL ---
+   # "ddruid": "https://ddruid:9088",
+}
+# Links that do NOT go through the proxy: clients can reach these directly.
+# They appear on the home page, and http://<gateway>/<name> simply redirects there.
+DIRECT_LINKS = {
+   "unifi": "https://cwefwfw",
+}
+# Non-HTTP ports (Oracle, Postgres, SSH...): gateway port -> ("alias", real port, {details})
+# Clients connect to xxxxxx:<gateway port>. Every gateway port must be unique.
+# Convention: first digit = environment (1 Dev, 2 SIT, 3 UAT, 4 Pre-Prod)
+# Details (all optional): "label", "user", and for Oracle "service" or "sid",
+# for Postgres "database". Passwords do NOT go here, see DB_PASSWORDS_FILE below.
+TCP_FORWARDS = {
+   # --- Oracle (SAMPLES: replace alias, service/SID and username) ---
+   11523: ("doracle", 1523, {"label": "FinCore DB", "service": "fincorepdb1", "user": "fincore"}),
+   21523: ("soracle", 1523, {"label": "FinCore SIT DB", "service": "fincorepdb1", "user": "fincore"}),
+   31523: ("uoracle", 1523, {"label": "FinCore UAT DB", "sid": "fincorepdb1", "user": "fincore"}),
+   # --- Postgres (SAMPLES) ---
+   15432: ("dpg", 5432, {"label": "Druid metadata", "database": "druid", "user": "druid"}),
+   25432: ("spg", 5432, {"label": "Druid metadata", "database": "druid", "user": "druid"}),
+   # --- SSH to other servers (Hadoop nodes are added automatically below) ---
+   # 10022: ("dedge1", 22),
+   1986: ("us",22, {"label": "UAT Staging Server"}),
+   1987: ("uj",22, {"label": "UAT Jumper Server"})
+}
+# Passwords live in a separate JSON file next to this script, keyed by gateway port:
+#   {"11523": "secret1", "15432": "secret2"}
+# It is re-read on every page load, so edits show up without a restart.
+# WARNING: anyone who can open the home page can see these. Keep ALLOWED_CLIENTS set.
+DB_PASSWORDS_FILE = "db_passwords.json"
+SHOW_PASSWORDS = True
+# Service type shown on the home page, picked from the real port
+SERVICE_TYPES = {22: "SSH", 1521: "Oracle", 1523: "Oracle", 5432: "Postgres"}
+# SSH to every Hadoop node in ROUTES (dnn1, sjn2, pdn7 ...), each on its own gateway port:
+#   <env digit> 22 <role digit> <node number>   e.g. dnn1 -> 12211, sjn2 -> 22222, pdn7 -> 42237
+#   env: d=1 s=2 u=3 p=4   role: nn=1 jn=2 dn=3
+SSH_FOR_HADOOP_NODES = True
+_ENV_DIGIT = {"d": 1, "s": 2, "u": 3, "p": 4}
+_ROLE_DIGIT = {"nn": 1, "jn": 2, "dn": 3}
+if SSH_FOR_HADOOP_NODES:
+   for _n in ROUTES:
+       _m = re.fullmatch(r"([a-z])([a-z]{2})(\d)", _n)
+       if _m and _m.group(1) in _ENV_DIGIT and _m.group(2) in _ROLE_DIGIT:
+           _gp = _ENV_DIGIT[_m.group(1)] * 10000 + 2200 + _ROLE_DIGIT[_m.group(2)] * 10 + int(_m.group(3))
+           TCP_FORWARDS.setdefault(_gp, (_n, 22))
+# Optional: the real hostname(s) a UI uses for itself in its links,
+# so those links get rewritten too, e.g. {"dnn1": ["devnn1.yourorg.local"]}
+REAL_NAMES = {}
+# Home page naming: first letter = environment, next two = component, then number.
+# e.g. dnn1 -> Dev / NameNode 1, sjn2 -> SIT / JournalNode 2, pdn7 -> Pre-Prod / DataNode 7
+ENVIRONMENTS = {"d": "Dev", "s": "SIT", "u": "UAT", "p": "Pre-Prod"}
+ROLES = {"nn": "NameNode", "jn": "JournalNode", "dn": "DataNode" ,"uatemail":"UAT Email Server"}
+# Optional overrides for routes that don't follow the pattern -> (environment, description)
+LABELS = {
+   "uat": ("UAT", "FinCore UAT"),
+   "unifi": ("UAT", "NiFi"),
+   # "ddruid": ("Dev", "Druid"),
+}
+ALLOWED_CLIENTS = set()          # e.g. {"xxxxxx", "xxxxxx"}; empty = anyone
+VERIFY_TLS = True                # certificate checks for https backends
+NO_TLS_VERIFY = set()            # routes with self-signed certs, e.g. {"ddruid"}
+CA_FILE = None                   # path to your internal CA .pem file, if needed
+TIMEOUT = 60
+# -----------------------------------------------------------------------------
+ROUTE_COOKIE = "ui_gateway_route"
+TEXT_TYPES = ("text/", "javascript", "json", "xml")
+MAX_REWRITE = 20 * 1024 * 1024
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+             "te", "trailers", "transfer-encoding", "upgrade", "proxy-connection"}
+ROUTE_URLS = {name: (f"http://{name}:{t}" if isinstance(t, int) else t.rstrip("/"))
+             for name, t in ROUTES.items()}
+BACKENDS = {name: urlsplit(url) for name, url in ROUTE_URLS.items()}
+
+def default_port(scheme):
+   return 443 if scheme == "https" else 80
+
+# Every way a backend may refer to itself -> (route, with "http://" prefix?)
+_pairs = {}
+for _name, _u in BACKENDS.items():
+   _port = _u.port or default_port(_u.scheme)
+   for _host in [_u.hostname] + REAL_NAMES.get(_name, []):
+       _pairs[f"{_u.scheme}://{_host}:{_port}".encode()] = (_name, True)
+       if _port == default_port(_u.scheme):
+           _pairs[f"{_u.scheme}://{_host}".encode()] = (_name, True)
+       _pairs[f"{_host}:{_port}".encode()] = (_name, False)
+_REWRITE_RE = re.compile(
+   b"(?:" + b"|".join(re.escape(k) for k in sorted(_pairs, key=len, reverse=True)) + rb")(?!\d)"
+)
+
+def rewrite(data, public):
+   """Replace backend addresses with <public>/<route>, public = address the browser used."""
+   def sub(m):
+       name, with_scheme = _pairs[m.group(0)]
+       return (f"http://{public}/{name}" if with_scheme else f"{public}/{name}").encode()
+   return _REWRITE_RE.sub(sub, data)
+
+def fix_location(loc, route, public):
+   if loc.startswith("/") and not loc.startswith("//"):
+       return f"/{route}{loc}"
+   return rewrite(loc.encode(), public).decode()
+
+_HOST_OK = re.compile(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9A-Fa-f:.]+\](:\d{1,5})?")
+
+def fix_cookie(cookie):
+   # Cookies must belong to this gateway, and the client side is plain http
+   cookie = re.sub(r";\s*Domain=[^;]*", "", cookie, flags=re.I)
+   return re.sub(r";\s*Secure\s*(?=;|$)", "", cookie, flags=re.I)
+
+def load_db_passwords():
+   path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DB_PASSWORDS_FILE)
+   try:
+       with open(path, encoding="utf-8") as f:
+           return {str(k): str(v) for k, v in json.load(f).items()}
+   except FileNotFoundError:
+       return {}
+   except (OSError, ValueError) as exc:
+       print(f"Could not read {DB_PASSWORDS_FILE}: {exc}")
+       return {}
+
+def tcp_meta(t):
+   """Third item of a TCP_FORWARDS entry: a label string or a details dict."""
+   if len(t) < 3:
+       return {}
+   return dict(t[2]) if isinstance(t[2], dict) else {"label": str(t[2])}
+
+_ROLE_ORDER = list(ROLES)
+_ENV_ORDER = list(ENVIRONMENTS.values())
+
+def label_for(name):
+   """(environment, description, sort key) for a route on the home page."""
+   if name in LABELS:
+       env, desc = LABELS[name]
+       return env, desc, (len(_ROLE_ORDER), name)
+   env = ENVIRONMENTS.get(name[:1].lower(), "Other")
+   m = re.fullmatch(r"[a-z]([a-z]{2})(\d+)", name.lower())
+   if m and m.group(1) in ROLES:
+       return (env, f"{ROLES[m.group(1)]} {int(m.group(2))}",
+               (_ROLE_ORDER.index(m.group(1)), int(m.group(2))))
+   return env, name, (len(_ROLE_ORDER), name)
+
+def _pipe(a, b):
+   """Copy bytes both ways until either side closes."""
+   socks = [a, b]
+   try:
+       while True:
+           readable, _, errored = select.select(socks, [], socks)
+           if errored:
+               return
+           for s in readable:
+               data = s.recv(65536)
+               if not data:
+                   return
+               (b if s is a else a).sendall(data)
+   except OSError:
+       pass
+
+def make_tcp_handler(target_host, target_port):
+   class TcpForward(socketserver.BaseRequestHandler):
+       def handle(self):
+           client = self.request
+           if ALLOWED_CLIENTS and self.client_address[0] not in ALLOWED_CLIENTS:
+               return
+           try:
+               upstream = socket.create_connection((target_host, target_port), TIMEOUT)
+           except OSError as exc:
+               print(f"TCP {target_host}:{target_port} unreachable: {exc}")
+               return
+           upstream.settimeout(None)
+           for sock in (client, upstream):
+               sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+           try:
+               _pipe(client, upstream)
+           finally:
+               upstream.close()
+   return TcpForward
+
+class TcpServer(socketserver.ThreadingTCPServer):
+   daemon_threads = True
+
+PAGE_TEMPLATE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UI Gateway</title>
+<style>
+:root{--bg:#f5f6f8;--panel:#fff;--inset:#f0f2f5;--text:#1d2330;--muted:#6b7280;--accent:#2563eb;--accent-soft:#e8efff;--border:#e2e5ea;--ok:#0f766e;--on-accent:#fff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#121519;--panel:#1b1f26;--inset:#14181e;--text:#e6e8eb;--muted:#9aa3ae;--accent:#7aa7ff;--accent-soft:#1f2b44;--border:#2a2f38;--ok:#5eead4;--on-accent:#0b1220;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:1180px;margin:0 auto;padding:28px 24px 60px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;margin-bottom:16px}
+h1{margin:0;font-size:22px}
+.sub{color:var(--muted);margin:2px 0 0;font-size:13px}
+code,.mono{font-family:Consolas,"Cascadia Mono",monospace}
+#q{flex:1 1 300px;padding:9px 14px;font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:8px}
+#q:focus{outline:2px solid var(--accent);outline-offset:-1px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:24px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+nav button{font:inherit;font-size:14px;padding:6px 14px;border-radius:999px;border:1px solid var(--border);background:var(--panel);color:var(--text);cursor:pointer}
+nav button .count{color:var(--muted);font-size:12px;margin-left:6px}
+nav button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+nav button[aria-pressed=true] .count{color:var(--on-accent);opacity:.75}
+.env{margin-bottom:36px}
+.env>h2{font-size:19px;margin:0 0 4px}
+h3{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:16px 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+.card{display:flex;flex-direction:column;gap:2px;padding:12px 14px;background:var(--panel);border:1px solid var(--border);border-radius:10px;text-decoration:none;color:var(--text);min-width:0}
+a.card:hover,a.card:focus{border-color:var(--accent);outline:none}
+.name{font-weight:600}
+.path{color:var(--accent);font-size:13px}
+.target{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.badge{font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);margin-left:8px;vertical-align:1px}
+.copyrow{display:flex;gap:6px;align-items:center;margin-top:6px}
+.copyrow code{flex:1;font-size:12px;overflow-wrap:anywhere;background:var(--inset);padding:4px 8px;border-radius:6px}
+.copy{font:inherit;font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);cursor:pointer;white-space:nowrap}
+.copy:hover{border-color:var(--accent)}
+.copy.done{color:var(--ok);border-color:var(--ok)}
+.tablewrap{overflow-x:auto;background:var(--panel);border:1px solid var(--border);border-radius:10px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 14px;border-bottom:1px solid var(--border);white-space:nowrap}
+th{font-size:12px;color:var(--muted);font-weight:600}
+tbody tr:last-child td{border-bottom:0}
+td.cmd{width:100%;min-width:260px}
+td.cmd .copyrow{margin:0}
+.empty{color:var(--muted);display:none;margin-top:24px}
+.grid.wide{grid-template-columns:repeat(auto-fill,minmax(420px,1fr))}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 10px;margin:10px 0 0;align-items:center}
+.kv dt{color:var(--muted);font-size:12px}
+.kv dd{margin:0;display:flex;gap:6px;align-items:center;min-width:0}
+.kv code{flex:1;font-size:12px;overflow-wrap:anywhere;background:var(--inset);padding:4px 8px;border-radius:6px;min-width:0}
+.kv code.secret{letter-spacing:.1em}
+</style></head><body><main>
+<header>
+<div>
+<h1>UI Gateway</h1>
+<p class="sub">Web UIs at <code>http://{{HOST}}/&lt;name&gt;/</code> &middot; databases and SSH at <code>{{GWHOST}}:&lt;port&gt;</code></p>
+</div>
+<input id="q" type="search" placeholder="Search, e.g. namenode, oracle, ssh, pdn3" autofocus>
+</header>
+<nav id="tabs">{{TABS}}</nav>
+{{BODY}}
+<p class="empty" id="empty">Nothing matches.</p>
+</main>
+<script>
+const q = document.getElementById("q");
+const tabs = Array.from(document.querySelectorAll("#tabs button"));
+let current = location.hash.slice(1) || "all";
+if (!tabs.some(b => b.dataset.env === current)) current = "all";
+function apply() {
+ const t = q.value.trim().toLowerCase();
+ let any = false;
+ tabs.forEach(b => b.setAttribute("aria-pressed", String(b.dataset.env === current)));
+ document.querySelectorAll(".env").forEach(env => {
+   const envOn = current === "all" || env.dataset.env === current;
+   let envShown = 0;
+   env.querySelectorAll(".block").forEach(block => {
+     let shown = 0;
+     block.querySelectorAll("[data-search]").forEach(item => {
+       const match = envOn && item.dataset.search.includes(t);
+       item.style.display = match ? "" : "none";
+       if (match) shown++;
+     });
+     block.style.display = shown ? "" : "none";
+     envShown += shown;
+   });
+   env.style.display = envShown ? "" : "none";
+   if (envShown) any = true;
+ });
+ document.getElementById("empty").style.display = any ? "none" : "block";
+}
+tabs.forEach(b => b.addEventListener("click", () => {
+ current = b.dataset.env;
+ history.replaceState(null, "", current === "all" ? location.pathname : "#" + current);
+ apply();
+}));
+window.addEventListener("hashchange", () => {
+ const h = location.hash.slice(1) || "all";
+ current = tabs.some(b => b.dataset.env === h) ? h : "all";
+ apply();
+});
+q.addEventListener("input", apply);
+function copyText(text) {
+ if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+ const ta = document.createElement("textarea");
+ ta.value = text;
+ ta.style.position = "fixed";
+ ta.style.opacity = "0";
+ document.body.appendChild(ta);
+ ta.select();
+ try { document.execCommand("copy"); } finally { ta.remove(); }
+ return Promise.resolve();
+}
+document.addEventListener("click", e => {
+ const rev = e.target.closest(".reveal");
+ if (rev) {
+   const code = rev.parentElement.querySelector("code");
+   const hidden = rev.textContent === "Show";
+   code.textContent = hidden ? rev.dataset.secret : "\u2022".repeat(10);
+   rev.textContent = hidden ? "Hide" : "Show";
+   return;
+ }
+ const btn = e.target.closest(".copy");
+ if (!btn || !btn.dataset.copy) return;
+ copyText(btn.dataset.copy).then(() => {
+   btn.textContent = "Copied";
+   btn.classList.add("done");
+   setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1500);
+ });
+});
+apply();
+</script></body></html>"""
+
+class Gateway(http.server.BaseHTTPRequestHandler):
+   protocol_version = "HTTP/1.1"
+   def do_GET(self):
+       self.handle_any()
+   do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_GET
+   def public_host(self):
+       """The address the browser used (localhost:8080, xxxxxx:8080, ...)."""
+       host = (self.headers.get("Host") or "").strip()
+       return host if _HOST_OK.fullmatch(host) else PUBLIC_HOST
+   # ------------------------------------------------------------ routing ---
+   def handle_any(self):
+       if ALLOWED_CLIENTS and self.client_address[0] not in ALLOWED_CLIENTS:
+           return self.simple(403, "Not allowed")
+       if self.path == "/" and not self.headers.get("Referer"):
+           return self.index()
+       first = self.path[1:].split("/", 1)[0].split("?", 1)[0]
+       if first in DIRECT_LINKS:                       # no proxying, just send them there
+           rest = self.path[1 + len(first):].lstrip("/")
+           return self.redirect(DIRECT_LINKS[first].rstrip("/") + "/" + rest)
+       route, upstream_path, explicit = self.pick_route()
+       if route is None:
+           return self.simple(404, f"Unknown route. Open http://{self.public_host()}/ for the list.")
+       if upstream_path is None:                       # "/devnn1" -> "/devnn1/"
+           _, q, query = self.path.partition("?")
+           return self.redirect(f"/{route}/" + (q + query))
+       if not explicit and self.is_navigation():       # keep the prefix in the address bar
+           return self.redirect(f"/{route}{upstream_path}")
+       self.forward(route, upstream_path, explicit)
+   def pick_route(self):
+       seg, slash, rest = self.path[1:].partition("/")
+       name = seg.partition("?")[0]
+       if name in ROUTES:
+           if not slash:
+               return name, None, True
+           return name, "/" + rest, True
+       # Absolute path requested from inside a proxied page (e.g. /jmx, /static/...)
+       ref_name = urlsplit(self.headers.get("Referer", "")).path[1:].split("/", 1)[0]
+       if ref_name in ROUTES:
+           return ref_name, self.path, False
+       cookie_name = self.cookie_route()
+       if cookie_name in ROUTES:
+           return cookie_name, self.path, False
+       return None, self.path, False
+   def cookie_route(self):
+       for part in (self.headers.get("Cookie") or "").split(";"):
+           key, _, value = part.strip().partition("=")
+           if key == ROUTE_COOKIE:
+               return value
+       return None
+   def is_navigation(self):
+       if self.command != "GET":
+           return False
+       mode = self.headers.get("Sec-Fetch-Mode")
+       if mode:
+           return mode == "navigate"
+       return "text/html" in self.headers.get("Accept", "")
+   # ----------------------------------------------------------- proxying ---
+   def forward(self, route, upstream_path, explicit):
+       u = BACKENDS[route]
+       port = u.port or default_port(u.scheme)
+       backend_origin = f"{u.scheme}://{u.netloc}"
+       public = self.public_host()
+       pub_name, _, pub_port = public.rpartition(":") if not public.endswith("]") else (public, "", "")
+       if not pub_name or not pub_port.isdigit():
+           pub_name, pub_port = public, "80"
+       length = int(self.headers.get("Content-Length") or 0)
+       body = self.rfile.read(length) if length else None
+       headers = {}
+       for k, v in self.headers.items():
+           kl = k.lower()
+           if kl in HOP_BY_HOP or kl in ("host", "accept-encoding", "content-length"):
+               continue
+           if kl == "cookie":
+               v = "; ".join(c for c in v.split("; ") if not c.startswith(ROUTE_COOKIE + "="))
+               if not v:
+                   continue
+           elif kl == "origin":
+               v = backend_origin
+           elif kl == "referer":
+               v = v.replace(f"http://{public}/{route}", backend_origin, 1)
+           headers[k] = v
+       headers.update({
+           "Host": u.netloc,
+           "Accept-Encoding": "identity",
+           "X-Forwarded-For": self.client_address[0],
+           "X-Forwarded-Host": public,
+           "X-Forwarded-Proto": "http",
+           "X-Forwarded-Prefix": f"/{route}",
+           # NiFi reverse-proxy headers
+           "X-ProxyScheme": "http",
+           "X-ProxyHost": pub_name,
+           "X-ProxyPort": pub_port,
+           "X-ProxyContextPath": f"/{route}",
+       })
+       try:
+           if u.scheme == "https":
+               ctx = ssl.create_default_context(cafile=CA_FILE)
+               if not VERIFY_TLS or route in NO_TLS_VERIFY:
+                   ctx.check_hostname = False
+                   ctx.verify_mode = ssl.CERT_NONE
+               conn = http.client.HTTPSConnection(u.hostname, port, timeout=TIMEOUT, context=ctx)
+           else:
+               conn = http.client.HTTPConnection(u.hostname, port, timeout=TIMEOUT)
+           conn.request(self.command, upstream_path, body=body, headers=headers)
+           resp = conn.getresponse()
+       except Exception as exc:
+           return self.simple(502, f"Could not reach {route} ({u.hostname}:{port}): {exc}")
+       try:
+           ctype = (resp.getheader("Content-Type") or "").lower()
+           no_body = (self.command == "HEAD" or resp.status in (204, 304)
+                      or 100 <= resp.status < 200)
+           do_rewrite = (not no_body and any(t in ctype for t in TEXT_TYPES)
+                         and (resp.getheader("Content-Encoding") or "identity").lower() == "identity")
+           data = b""
+           if do_rewrite:
+               data = resp.read(MAX_REWRITE + 1)
+               if len(data) > MAX_REWRITE:
+                   do_rewrite = False                  # too big: pass through untouched
+               else:
+                   data = rewrite(data, public)
+           self.send_response_only(resp.status, resp.reason)
+           self.log_request(resp.status)
+           for k, v in resp.getheaders():
+               kl = k.lower()
+               if kl in HOP_BY_HOP or (kl == "content-length" and do_rewrite):
+                   continue
+               if kl == "location":
+                   v = fix_location(v, route, public)
+               elif kl == "set-cookie":
+                   v = fix_cookie(v)
+               self.send_header(k, v)
+           if explicit:
+               self.send_header("Set-Cookie", f"{ROUTE_COOKIE}={route}; Path=/; SameSite=Lax")
+           if no_body:
+               self.end_headers()
+           elif do_rewrite:
+               self.send_header("Content-Length", str(len(data)))
+               self.end_headers()
+               self.wfile.write(data)
+           else:
+               if resp.getheader("Content-Length") is None:
+                   self.send_header("Connection", "close")
+                   self.close_connection = True
+               self.end_headers()
+               if data:
+                   self.wfile.write(data)
+               while True:
+                   chunk = resp.read(65536)
+                   if not chunk:
+                       break
+                   self.wfile.write(chunk)
+       except OSError:
+           self.close_connection = True
+       finally:
+           conn.close()
+   # ------------------------------------------------------------ helpers ---
+   def simple(self, code, text):
+       body = text.encode()
+       self.send_response(code)
+       self.send_header("Content-Type", "text/plain; charset=utf-8")
+       self.send_header("Content-Length", str(len(body)))
+       self.end_headers()
+       if self.command != "HEAD":
+           self.wfile.write(body)
+   def redirect(self, target):
+       self.send_response(302)
+       self.send_header("Location", target)
+       self.send_header("Content-Length", "0")
+       self.end_headers()
+   def db_card(self, gp, alias, port, kind, name, meta, env, gw_host, passwords):
+       esc = html.escape
+       hostport = "%s:%s" % (gw_host, gp)
+       user = meta.get("user", "")
+       service, sid, database = meta.get("service"), meta.get("sid"), meta.get("database")
+       password = passwords.get(str(gp), "") if SHOW_PASSWORDS else ""
+       rows = [("Host : Port", hostport, False)]
+       if kind == "Oracle":
+           if sid:
+               rows.append(("SID", sid, False))
+               jdbc = "jdbc:oracle:thin:@%s:%s" % (hostport, sid)
+               cli = ('sqlplus %s@"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%s))'
+                      '(CONNECT_DATA=(SID=%s)))"' % (user or "<user>", gw_host, gp, sid))
+           else:
+               svc = service or "<service>"
+               rows.append(("Service name", svc, False))
+               jdbc = "jdbc:oracle:thin:@//%s/%s" % (hostport, svc)
+               cli = "sqlplus %s@//%s/%s" % (user or "<user>", hostport, svc)
+           cli_label = "sqlplus"
+       elif kind == "Postgres":
+           db = database or "<database>"
+           rows.append(("Database", db, False))
+           jdbc = "jdbc:postgresql://%s/%s" % (hostport, db)
+           cli = "psql -h %s -p %s -U %s -d %s" % (gw_host, gp, user or "<user>", db)
+           cli_label = "psql"
+       else:
+           jdbc = cli = cli_label = None
+       if user:
+           rows.append(("Username", user, False))
+       if password:
+           rows.append(("Password", password, True))
+       if jdbc:
+           rows.append(("JDBC URL", jdbc, False))
+           rows.append((cli_label, cli, False))
+       kv = []
+       for label, value, secret in rows:
+           shown = "&bull;" * 10 if secret else esc(value)
+           reveal = ('<button type="button" class="copy reveal" data-secret="%s">Show</button>' % esc(value)
+                     if secret else "")
+           kv.append('<dt>%s</dt><dd><code%s>%s</code>%s'
+                     '<button type="button" class="copy" data-copy="%s">Copy</button></dd>'
+                     % (esc(label), ' class="secret"' if secret else "", shown, reveal, esc(value)))
+       search = esc(" ".join([alias, name, kind, env, str(gp), user, service or "", sid or "",
+                              database or "", "database"]).lower())
+       return ('<div class="card" data-search="%s">'
+               '<span class="name">%s<span class="badge">%s</span></span>'
+               '<span class="target">via gateway &rarr; %s:%s</span>'
+               '<dl class="kv">%s</dl></div>'
+               % (search, esc(name), esc(kind), esc(alias), port, "".join(kv)))
+   def index(self):
+       public = self.public_host()
+       gw_host = public.rsplit(":", 1)[0] if not public.endswith("]") else public
+       esc = html.escape
+       def conn(kind, gp):
+           if kind == "Oracle":
+               return "jdbc:oracle:thin:@//%s:%s/<service>" % (gw_host, gp)
+           if kind == "Postgres":
+               return "jdbc:postgresql://%s:%s/<database>" % (gw_host, gp)
+           if kind == "SSH":
+               return "ssh -p %s addmitam@%s" % (gp, gw_host)
+           return "%s:%s" % (gw_host, gp)
+       envs = {}
+       def bucket(env):
+           return envs.setdefault(env, {"ui": [], "db": [], "other": [], "ssh": []})
+       for n in list(ROUTES) + [d for d in DIRECT_LINKS if d not in ROUTES]:
+           env, desc, key = label_for(n)
+           bucket(env)["ui"].append((key, n, desc))
+       passwords = load_db_passwords()
+       for gp, t in TCP_FORWARDS.items():
+           alias, port = t[0], t[1]
+           meta = tcp_meta(t)
+           kind = SERVICE_TYPES.get(port, "Other")
+           env, desc, key = label_for(alias)
+           name = meta.get("label") or (desc if kind == "SSH" else alias)
+           slot = "ssh" if kind == "SSH" else ("db" if kind in ("Oracle", "Postgres") else "other")
+           bucket(env)[slot].append((key, gp, alias, port, kind, name, meta))
+       env_rank = {x: i for i, x in enumerate(_ENV_ORDER)}
+       order = sorted(envs, key=lambda x: (env_rank.get(x, len(env_rank)), x.lower()))
+       all_count = sum(len(v) for b in envs.values() for v in b.values())
+       tabs = ['<button type="button" data-env="all">All<span class="count">%d</span></button>' % all_count]
+       body = []
+       for env in order:
+           b = envs[env]
+           slug = esc(re.sub(r"[^a-z0-9]+", "-", env.lower()).strip("-"))
+           total = sum(len(v) for v in b.values())
+           tabs.append('<button type="button" data-env="%s">%s<span class="count">%d</span></button>'
+                       % (slug, esc(env), total))
+           parts = ['<section class="env" data-env="%s"><h2>%s</h2>' % (slug, esc(env))]
+           if b["ui"]:
+               cards = []
+               for _, n, desc in sorted(b["ui"]):
+                   if n in DIRECT_LINKS:
+                       url = DIRECT_LINKS[n]
+                       search = esc(" ".join([n, desc, env, "web ui direct", url]).lower())
+                       cards.append(
+                           '<a class="card" href="%s" data-search="%s">'
+                           '<span class="name">%s<span class="badge">Direct</span></span>'
+                           '<span class="path mono">%s</span>'
+                           '<span class="target">Opens directly, not via the gateway</span></a>'
+                           % (esc(url), search, esc(desc or n), esc(url)))
+                       continue
+                   search = esc(" ".join([n, desc, env, "web ui", ROUTE_URLS[n]]).lower())
+                   cards.append(
+                       '<a class="card" href="/%s/" data-search="%s">'
+                       '<span class="name">%s</span>'
+                       '<span class="path mono">/%s/</span>'
+                       '<span class="target">%s</span></a>'
+                       % (esc(n), search, esc(desc or n), esc(n), esc(ROUTE_URLS[n])))
+               parts.append('<div class="block"><h3>Web UIs</h3><div class="grid">%s</div></div>'
+                            % "".join(cards))
+           for slot, title in (("db", "Databases"), ("other", "Other ports")):
+               if not b[slot]:
+                   continue
+               cards = []
+               for _, gp, alias, port, kind, name, meta in sorted(b[slot], key=lambda x: x[:2]):
+                   cards.append(self.db_card(gp, alias, port, kind, name, meta, env, gw_host, passwords))
+               grid = "grid wide" if slot == "db" else "grid"
+               parts.append('<div class="block"><h3>%s</h3><div class="%s">%s</div></div>'
+                            % (title, grid, "".join(cards)))
+           if b["ssh"]:
+               rows = []
+               for _, gp, alias, port, kind, name, meta in sorted(b["ssh"], key=lambda x: x[:2]):
+                   c = conn("SSH", gp)
+                   search = esc(" ".join([alias, name, "ssh", env, str(gp)]).lower())
+                   rows.append(
+                       '<tr data-search="%s"><td>%s</td><td class="mono">%s</td>'
+                       '<td class="mono">%s:%s</td>'
+                       '<td class="cmd"><div class="copyrow"><code>%s</code>'
+                       '<button type="button" class="copy" data-copy="%s">Copy</button></div></td></tr>'
+                       % (search, esc(name), esc(alias), esc(gw_host), gp, esc(c), esc(c)))
+               parts.append('<div class="block"><h3>SSH</h3><div class="tablewrap"><table>'
+                            '<thead><tr><th>Server</th><th>Host</th><th>Connect to</th><th>Command</th></tr></thead>'
+                            '<tbody>%s</tbody></table></div></div>' % "".join(rows))
+           parts.append("</section>")
+           body.append("".join(parts))
+       page = (PAGE_TEMPLATE.replace("{{HOST}}", esc(public))
+               .replace("{{GWHOST}}", esc(gw_host))
+               .replace("{{TABS}}", "".join(tabs))
+               .replace("{{BODY}}", "".join(body))).encode()
+       self.send_response(200)
+       self.send_header("Content-Type", "text/html; charset=utf-8")
+       self.send_header("Cache-Control", "no-store")
+       self.send_header("Content-Length", str(len(page)))
+       self.end_headers()
+       if self.command != "HEAD":
+           self.wfile.write(page)
+
+if __name__ == "__main__":
+   server = http.server.ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Gateway)
+   print(f"UI gateway listening on {LISTEN_HOST}:{LISTEN_PORT}")
+   print(f"Home page: http://localhost:{LISTEN_PORT}/  or  http://{PUBLIC_HOST}/")
+   for n in sorted(ROUTES):
+       print(f"  http://{PUBLIC_HOST}/{n}/  ->  {ROUTE_URLS[n]}")
+   for n, url in sorted(DIRECT_LINKS.items()):
+       print(f"  http://{PUBLIC_HOST}/{n}  ->  redirect to {url} (direct)")
+   for gw_port, target in sorted(TCP_FORWARDS.items()):
+       host, port = target[0], target[1]
+       try:
+           tcp = TcpServer((LISTEN_HOST, gw_port), make_tcp_handler(host, port))
+       except OSError as exc:
+           print(f"  tcp port {gw_port} NOT started: {exc}")
+           continue
+       threading.Thread(target=tcp.serve_forever, daemon=True).start()
+       print(f"  tcp {PUBLIC_HOST.split(':')[0]}:{gw_port}  ->  {host}:{port}")
+   try:
+       server.serve_forever()
+   except KeyboardInterrupt:
+       pass
